@@ -91,8 +91,19 @@ fn process_exists(pid: i32) -> bool {
         // From the POSIX standard: If sig is 0 (the null signal), error checking
         // is performed but no signal is actually sent. The null signal can be
         // used to check the validity of pid.
+        //
+        // Returns:
+        // - 0 if process exists and can be signaled
+        // - -1 with ESRCH if process doesn't exist
+        // - -1 with EPERM if process exists but caller lacks permission (e.g., sandbox)
         let result = libc::kill(pid, 0);
-        result == 0
+        if result == 0 {
+            return true;
+        }
+        // Check errno to distinguish between ESRCH (no process) and EPERM (permission denied)
+        // EPERM means the process exists, we just can't signal it
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        errno == libc::EPERM
     }
 }
 
@@ -416,5 +427,44 @@ mod tests {
             pidfile.acquire(),
             Err(PidlockError::File(PidFileError::IO(..)))
         );
+    }
+
+    #[test]
+    fn test_process_exists_current_process() {
+        // The current process should always exist
+        let current_pid = std::process::id() as i32;
+        assert!(super::process_exists(current_pid));
+    }
+
+    #[test]
+    fn test_process_exists_nonexistent_process() {
+        // PID 0 is the kernel/scheduler on Unix and should not be signalable
+        // by a normal user process, but it technically "exists".
+        // Use a very high PID that almost certainly doesn't exist.
+        // On most systems, PIDs are limited to 32768 or 4194304.
+        // Using a high value that's unlikely to be in use.
+        let nonexistent_pid = 4_000_000;
+        assert!(!super::process_exists(nonexistent_pid));
+    }
+
+    #[test]
+    fn test_get_owner_with_current_process() {
+        // Create a pid file with the current process's PID
+        let (_tmp, path) = make_pid_path();
+        let current_pid = std::process::id();
+
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path.clone())
+            .expect("Could not open file for writing");
+
+        file.write_all(current_pid.to_string().as_bytes()).unwrap();
+        drop(file);
+
+        let pidfile = Pidlock::new(path);
+        // Since the current process exists, get_owner should return Some(current_pid)
+        let owner = pidfile.get_owner().unwrap();
+        assert_eq!(owner, Some(current_pid));
     }
 }

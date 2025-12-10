@@ -51,9 +51,24 @@ fn repo_hash(repo_root: &AbsoluteSystemPath) -> String {
 }
 
 fn daemon_file_root(repo_hash: &str) -> AbsoluteSystemPathBuf {
-    AbsoluteSystemPathBuf::new(std::env::temp_dir().to_str().expect("UTF-8 path"))
-        .expect("temp dir is valid")
-        .join_component("turbod")
+    // Use a stable config directory instead of temp directory to avoid issues
+    // in sandboxed environments where TMPDIR may differ between processes.
+    // Falls back to temp directory if config directory cannot be determined.
+    let base_dir = match turborepo_dirs::config_dir() {
+        Ok(Some(config_dir)) => config_dir,
+        Ok(None) | Err(_) => {
+            tracing::warn!(
+                "Could not determine config directory, falling back to temp directory for daemon \
+                 files"
+            );
+            AbsoluteSystemPathBuf::new(std::env::temp_dir().to_str().expect("UTF-8 path"))
+                .expect("temp dir is valid")
+        }
+    };
+
+    base_dir
+        .join_component("turborepo")
+        .join_component("daemon")
         .join_component(repo_hash)
 }
 
@@ -135,7 +150,7 @@ pub(crate) mod proto {
 mod test {
     use turbopath::AbsoluteSystemPathBuf;
 
-    use super::repo_hash;
+    use super::{daemon_file_root, repo_hash};
 
     #[test]
     fn test_repo_hash() {
@@ -148,5 +163,49 @@ mod test {
 
         assert_eq!(hash, expected_hash);
         assert_eq!(hash.len(), 16);
+    }
+
+    #[test]
+    fn test_daemon_file_root_structure() {
+        let repo_hash = "abc123def456";
+        let daemon_root = daemon_file_root(repo_hash);
+
+        // The path should end with turborepo/daemon/<repo_hash>
+        let path_str = daemon_root.to_string();
+        assert!(
+            path_str.ends_with(&format!("turborepo/daemon/{}", repo_hash))
+                || path_str.ends_with(&format!("turborepo\\daemon\\{}", repo_hash)),
+            "Expected path to end with turborepo/daemon/{}, got: {}",
+            repo_hash,
+            path_str
+        );
+    }
+
+    #[test]
+    fn test_daemon_file_root_uses_config_dir() {
+        // Verify that daemon_file_root uses the config directory, not temp directory
+        let repo_hash = "test_hash";
+        let daemon_root = daemon_file_root(repo_hash);
+        let temp_dir = std::env::temp_dir();
+
+        // The daemon root should NOT be under the temp directory
+        // (unless config_dir fallback is used, which we can't easily test)
+        // Instead, just verify the path structure is correct
+        let path_str = daemon_root.to_string();
+
+        // Should contain the expected structure
+        assert!(
+            path_str.contains("turborepo") && path_str.contains("daemon"),
+            "Expected path to contain turborepo/daemon structure, got: {}",
+            path_str
+        );
+
+        // The path should NOT start with the old "turbod" directory directly under temp
+        let old_style_path = temp_dir.join("turbod");
+        assert!(
+            !path_str.starts_with(old_style_path.to_str().unwrap_or("")),
+            "Path should not use old temp-based turbod directory: {}",
+            path_str
+        );
     }
 }
